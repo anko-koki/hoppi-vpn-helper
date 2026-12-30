@@ -113,7 +113,7 @@ for (( attempt=0; attempt<25; attempt++ )); do
   if [[ -S "$socket" ]] && [[ "$(stat -f '%u:%g:%Lp' "$socket")" == "$SUDO_UID:$SUDO_GID:600" ]] &&
     "$node" "$helper_dir/vpn-control.cjs" status >/dev/null 2>&1; then
     printf '導入完了。%s\n' "$(cat "$helper_dir/version.txt")"
-    printf '資格情報の登録: %s %s/vpn-credentials.cjs set\n' "$node" "$helper_dir"
+    printf '資格情報の登録: "%s" %s/vpn-credentials.cjs set\n' "$node" "$helper_dir"
     exit 0
   fi
   sleep 0.2
