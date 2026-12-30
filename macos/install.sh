@@ -7,9 +7,11 @@ source "$package_dir/common.sh"
 require_target_mac
 [[ "$EUID" -eq 0 && "${SUDO_UID:-0}" =~ ^[1-9][0-9]*$ && "${SUDO_GID:-}" =~ ^[0-9]+$ ]] ||
   fail '登録するMacユーザーで sudo /bin/bash install.sh を実行してください。'
-node="$(find_node)"
-if [[ ! -x /opt/homebrew/bin/openfortivpn && ! -x /usr/local/bin/openfortivpn && ! -x /usr/bin/openfortivpn ]]; then
-  fail 'openfortivpn が必要です。管理者権限なしで brew install openfortivpn を実行してから再実行してください。'
+check_runtime
+node="$runtime_dir/node"
+check_trusted_path "$(dirname "$helper_dir")" directory || fail 'VPNヘルパーの親ディレクトリの権限が不正です。'
+if [[ -e "$helper_dir" ]]; then
+  check_trusted_path "$helper_dir" directory || fail '既存のVPNヘルパーのディレクトリの権限が不正です。'
 fi
 
 if [[ -e "$helper_dir" || -e "$plist" ]] && [[ "${1:-}" != --update ]]; then

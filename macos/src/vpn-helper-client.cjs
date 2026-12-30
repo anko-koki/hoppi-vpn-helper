@@ -1,19 +1,15 @@
 const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn, execFileSync } = require('node:child_process');
-const { HELPER_VERSION, DEFAULT_SOCKET_PATH } = require('./vpn-helper-daemon.cjs');
+const { spawn } = require('node:child_process');
+const { HELPER_VERSION, DEFAULT_SOCKET_PATH, NODE_PATH, OPENFORTIVPN_PATH, trustedExecutable } = require('./vpn-helper-daemon.cjs');
 
 const HELPER_LABEL = 'local.hoppiidesk.vpn-helper';
 const HELPER_DIR = '/usr/local/lib/hoppii-vpn-helper';
 const HELPER_PATH = `${HELPER_DIR}/helper.cjs`;
 const HELPER_PLIST_PATH = `/Library/LaunchDaemons/${HELPER_LABEL}.plist`;
 const HELPER_LOG_PATH = '/var/log/hoppii-vpn-helper.log';
-const NODE_CANDIDATES = [
-  '/opt/homebrew/bin/node',
-  '/usr/local/bin/node',
-  '/usr/bin/node',
-];
+
 
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
@@ -27,17 +23,8 @@ function appleScriptString(value) {
     .replace(/\n/g, '\\n')}"`;
 }
 
-function findNodeBinary({ existsSync = fs.existsSync, which = null } = {}) {
-  for (const candidate of NODE_CANDIDATES) {
-    if (existsSync(candidate)) return candidate;
-  }
-  try {
-    const out = which
-      ? which('node')
-      : execFileSync('/usr/bin/which', ['node'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    if (out && existsSync(out)) return out;
-  } catch {}
-  return null;
+function findNodeBinary({trust=trustedExecutable}={}) {
+  return trust(NODE_PATH) && trust(OPENFORTIVPN_PATH) ? NODE_PATH : null;
 }
 
 function xmlEscape(value) {
@@ -92,11 +79,13 @@ function buildInstallShellScript({
   helperPath = HELPER_PATH,
   plistPath = HELPER_PLIST_PATH,
   plistContent,
+  runtimeCheckPath,
   label = HELPER_LABEL,
 }) {
   const plistB64 = Buffer.from(plistContent, 'utf8').toString('base64');
   return [
     'set -e',
+    ...(runtimeCheckPath ? [`. ${shellQuote(runtimeCheckPath)}`, 'check_runtime', `check_trusted_path ${shellQuote(path.dirname(helperDir))} directory`, `if [ -e ${shellQuote(helperDir)} ]; then check_trusted_path ${shellQuote(helperDir)} directory; fi`, `[ ! -L ${shellQuote(helperPath)} ] && [ ! -L ${shellQuote(plistPath)} ]`] : []),
     `/bin/mkdir -p ${shellQuote(helperDir)}`,
     `/usr/sbin/chown root:wheel ${shellQuote(helperDir)}`,
     `/bin/chmod 0755 ${shellQuote(helperDir)}`,
@@ -197,7 +186,7 @@ function createVpnHelperClient({
   plistPath = HELPER_PLIST_PATH,
   label = HELPER_LABEL,
   existsSync = fs.existsSync,
-  findNode = () => findNodeBinary({ existsSync }),
+  findNode = () => findNodeBinary(),
   spawnProc = spawn,
   getUid = () => (typeof process.getuid === 'function' ? process.getuid() : -1),
   getGid = () => (typeof process.getgid === 'function' ? process.getgid() : -1),
@@ -254,12 +243,12 @@ function createVpnHelperClient({
   async function install() {
     const nodePath = findNode();
     if (!nodePath) {
-      throw new Error('Node.js が見つかりません。Homebrew で `brew install node` を実行してからヘルパーをインストールしてください。');
+      throw new Error('管理者が導入したVPNランタイムを確認してください。');
     }
     const uid = getUid();
     const gid = getGid();
     const plistContent = buildHelperPlist({ label, nodePath, helperPath, socketPath, uid, gid });
-    const script = buildInstallShellScript({ sourcePath, helperDir, helperPath, plistPath, plistContent, label });
+    const script = buildInstallShellScript({ sourcePath, helperDir, helperPath, plistPath, plistContent, label, runtimeCheckPath:path.join(__dirname,'../common.sh') });
     await runElevatedShell(script, { spawnProc });
     // Wait briefly for launchd to bind the Unix domain socket.
     for (let i = 0; i < 15; i++) {
@@ -278,8 +267,6 @@ function createVpnHelperClient({
 
   function launch({
     params,
-    cleanupPids = [],
-    cleanupScdServiceIds = [],
     onLog = () => {},
     onStarted = () => {},
     onExit = () => {},
@@ -308,9 +295,7 @@ function createVpnHelperClient({
         password: params.password,
         trustedCert: params.trustedCert,
         mode: params.mode || 'split',
-        owner: params.owner || 'hoppi-desk',
-        cleanupPids,
-        cleanupScdServiceIds,
+        owner: params.owner || 'hoppi-vpn-helper',
       })}\n`);
     });
 

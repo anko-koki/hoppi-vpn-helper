@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 
-const HELPER_VERSION = '1.2.2';
+const HELPER_VERSION = '1.2.4';
 const ALLOWED_HOST = 'sslvpn.hosei.ac.jp';
 const ALLOWED_PORT = 443;
 const MOODLE_HOST = 'cms.cis.k.hosei.ac.jp';
@@ -16,15 +16,14 @@ const MOODLE_PORT = 443;
 const SPLIT_SUBNET = '133.25.0.0/16';
 const SPLIT_RESOLVER_DIR = '/etc/resolver';
 const SPLIT_RESOLVER_PATH = '/etc/resolver/hosei.ac.jp';
+const SPLIT_RESOLVER_HEADER = '# Managed by Hoppi Desk';
 const UNIVERSITY_DNS_SERVERS = ['133.25.252.10', '133.25.242.141'];
 const DEFAULT_SOCKET_PATH = '/var/run/hoppii-vpn-helper.sock';
 const DEFAULT_MAX_SESSION_MS = 30 * 60 * 1000; // 30 minutes safety valve
 const MAX_RECENT_LOGS = 25;
-const BINARY_CANDIDATES = [
-  '/opt/homebrew/bin/openfortivpn',
-  '/usr/local/bin/openfortivpn',
-  '/usr/bin/openfortivpn',
-];
+const RUNTIME_DIR = '/Library/Application Support/Hoppi VPN/runtime';
+const NODE_PATH = path.join(RUNTIME_DIR, 'node');
+const OPENFORTIVPN_PATH = path.join(RUNTIME_DIR, 'openfortivpn');
 
 const GATEWAY_HANGUP_PATTERNS = [
   /modem hanging up/i,
@@ -109,28 +108,9 @@ function validateStartRequest(req) {
   if (typeof req.password !== 'string' || !req.password || /[\r\n\0]/.test(req.password)) {
     return { ok: false, error: 'パスワードが不正です。' };
   }
-  const cleanupPids = [];
-  if (req.cleanupPids !== undefined) {
-    if (!Array.isArray(req.cleanupPids) || req.cleanupPids.length > 16) {
-      return { ok: false, error: 'cleanupPids の形式が不正です。' };
-    }
-    for (const p of req.cleanupPids) {
-      if (!Number.isInteger(p) || p <= 1) {
-        return { ok: false, error: 'cleanupPids に不正なPIDが含まれています。' };
-      }
-      cleanupPids.push(p);
-    }
-  }
-  const cleanupScdServiceIds = [];
-  if (req.cleanupScdServiceIds !== undefined) {
-    if (!Array.isArray(req.cleanupScdServiceIds) || req.cleanupScdServiceIds.length > 16) {
-      return { ok: false, error: 'cleanupScdServiceIds の形式が不正です。' };
-    }
-    for (const sid of req.cleanupScdServiceIds) {
-      if (typeof sid !== 'string' || !/^[A-Za-z0-9._-]+$/.test(sid)) {
-        return { ok: false, error: 'cleanupScdServiceIds に不正なサービスIDが含まれています。' };
-      }
-      cleanupScdServiceIds.push(sid);
+  for (const field of ['cleanupPids', 'cleanupScdServiceIds']) {
+    if (req[field] !== undefined && (!Array.isArray(req[field]) || req[field].length)) {
+      return { ok: false, error: '後処理の対象はVPNヘルパーが管理します。' };
     }
   }
   const owner = typeof req.owner === 'string' && /^[A-Za-z0-9._-]{1,40}$/.test(req.owner) ? req.owner : 'client';
@@ -146,8 +126,6 @@ function validateStartRequest(req) {
       username: req.username.trim(),
       password: req.password,
       trustedCert: req.trustedCert.toLowerCase(),
-      cleanupPids,
-      cleanupScdServiceIds,
       owner,
       mode,
     },
@@ -164,11 +142,29 @@ function parseScutilPppServiceIds(output) {
   return [...ids];
 }
 
+function trustedExecutable(file, { lstat = fs.lstatSync } = {}) {
+  if (!path.isAbsolute(file) || file !== path.normalize(file)) return false;
+  try {
+    for (let current = file; ; current = path.dirname(current)) {
+      const stat = lstat(current);
+      if (stat.uid !== 0 || (stat.mode & 0o022)) return false;
+      if (current === file ? (!stat.isFile() || !(stat.mode & 0o100)) : !stat.isDirectory()) return false;
+      if (current === path.dirname(current)) return true;
+    }
+  } catch { return false; }
+}
+
 function defaultFindBinary() {
-  for (const candidate of BINARY_CANDIDATES) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
+  return trustedExecutable(OPENFORTIVPN_PATH) ? OPENFORTIVPN_PATH : null;
+}
+
+function processIdentity(pid, execFile) {
+  if (!Number.isInteger(pid) || pid <= 1) return '';
+  try {
+    return String(execFile('/bin/ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'comm='], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    })).trim();
+  } catch { return ''; }
 }
 
 function defaultProbeMoodle(timeoutMs = 2500) {
@@ -241,6 +237,8 @@ function createHelperServer({
   rmSync = fs.rmSync,
   mkdirSync = fs.mkdirSync,
   writeFileSync = fs.writeFileSync,
+  readFileSync = fs.readFileSync,
+  lstatSync = fs.lstatSync,
   existsSync = fs.existsSync,
   createWriteStream = fs.createWriteStream,
   splitResolverPath = SPLIT_RESOLVER_PATH,
@@ -248,10 +246,12 @@ function createHelperServer({
   killPid = (pid, sig) => process.kill(pid, sig),
   pidAlive = isPidAlive,
   wait = sleep,
+  identifyProcess = pid => processIdentity(pid, execFile),
   cleanupTimeoutMs = 10000,
   cleanupPollMs = 250,
 } = {}) {
   let activeSession = null;
+  let starting = null;
   let daemonState = 'disconnected'; // 'disconnected' | 'connecting' | 'connected' | 'error'
   let lastError = null;
   let lastDisconnectReason = null; // 'userRequested' | 'idleTimeout' | 'gatewayClosed' | null
@@ -301,17 +301,32 @@ function createHelperServer({
     } catch {}
   }
 
-  function findPppInterface() {
+  function listPppInterfaces() {
     try {
       const out = String(execFile('/sbin/ifconfig', ['-l'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }) || '');
-      return out.trim().split(/\s+/).find(name => /^ppp\d+$/.test(name)) || null;
+      return out.trim().split(/\s+/).filter(name => /^ppp\d+$/.test(name));
     } catch {
-      return null;
+      return [];
     }
   }
 
-  function hasPppInterface() {
-    return !!findPppInterface();
+  function findPppInterface(beforeInterfaces = null) {
+    const current = listPppInterfaces();
+    if (beforeInterfaces) {
+      return current.find(name => !beforeInterfaces.has(name)) || null;
+    }
+    return current[0] || null;
+  }
+
+  function isManagedSplitResolver(filePath) {
+    try {
+      const stat = lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) return false;
+      const content = String(readFileSync(filePath, 'utf8') || '');
+      return content.startsWith(SPLIT_RESOLVER_HEADER);
+    } catch {
+      return false;
+    }
   }
 
   function resolveGatewayRouteInfo() {
@@ -327,8 +342,12 @@ function createHelperServer({
 
   function applySplitTunnel(session, emitLog) {
     if (session.mode !== 'split' || session.splitApplied) return;
-    const pppIface = findPppInterface();
-    if (!pppIface) return;
+    const pppIface = findPppInterface(session.beforePppInterfaces);
+    if (!pppIface) {
+      emitLog('WARN:   No new ppp interface found for split-tunnel.');
+      return;
+    }
+    session.pppInterface = pppIface;
     session.splitApplied = true;
     // Pin the VPN gateway host route via the physical default gateway so 133.25.0.0/16 never loops sslvpn traffic into ppp0.
     const { gwIp, gateway } = session.gatewayRoute || resolveGatewayRouteInfo();
@@ -348,11 +367,21 @@ function createHelperServer({
     try {
       mkdirSync(path.dirname(splitResolverPath), { recursive: true, mode: 0o755 });
       const content = [
-        '# Managed by Hoppi Desk VPN split-tunnel (auto-removed on disconnect)',
+        `${SPLIT_RESOLVER_HEADER} VPN split-tunnel (auto-removed on disconnect)`,
         ...UNIVERSITY_DNS_SERVERS.map(ip => `nameserver ${ip}`),
         '',
       ].join('\n');
-      writeFileSync(splitResolverPath, content, { mode: 0o644 });
+      try {
+        writeFileSync(splitResolverPath, content, { flag: 'wx', mode: 0o644 });
+      } catch (writeErr) {
+        if (writeErr && writeErr.code === 'EEXIST' && isManagedSplitResolver(splitResolverPath)) {
+          rmSync(splitResolverPath, { force: true });
+          writeFileSync(splitResolverPath, content, { flag: 'wx', mode: 0o644 });
+          emitLog(`INFO:   Replaced stale managed split DNS resolver (${splitResolverPath}).`);
+        } else {
+          throw writeErr;
+        }
+      }
       session.addedSplitResolver = true;
       emitLog(`INFO:   Split DNS resolver configured (${splitResolverPath}).`);
     } catch (err) {
@@ -361,13 +390,13 @@ function createHelperServer({
   }
 
   function removeSplitTunnelArtifacts(session, emitLog) {
-    if (existsSync(splitResolverPath)) {
+    if (isManagedSplitResolver(splitResolverPath)) {
       try {
         rmSync(splitResolverPath, { force: true });
         emitLog(`INFO:   Removed split DNS resolver (${splitResolverPath}).`);
       } catch {}
     }
-    try {
+    if (session?.addedSplitRoute) try {
       execFile('/sbin/route', ['-n', 'delete', '-net', SPLIT_SUBNET], { stdio: ['ignore', 'ignore', 'ignore'] });
       if (session?.addedSplitRoute) emitLog(`INFO:   Removed split-tunnel route (${SPLIT_SUBNET}).`);
     } catch {}
@@ -390,7 +419,7 @@ function createHelperServer({
   function findChildPppdPid(parentPid) {
     if (!Number.isInteger(parentPid) || parentPid <= 1) return null;
     try {
-      const out = String(execFile('/usr/bin/pgrep', ['-P', String(parentPid), 'pppd'], {
+      const out = String(execFile('/usr/bin/pgrep', ['-P', String(parentPid), '-x', 'pppd'], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
       }) || '').trim();
@@ -413,7 +442,7 @@ function createHelperServer({
       type: 'status',
       version: HELPER_VERSION,
       state: daemonState,
-      running: !!activeSession,
+      running: !!(activeSession || starting),
       host: ALLOWED_HOST,
       port: ALLOWED_PORT,
       pid: activeSession?.child?.pid || null,
@@ -429,41 +458,53 @@ function createHelperServer({
     };
   }
 
-  async function terminatePidGracefully(pid, maxSteps, stepMs = 500) {
-    if (!pidAlive(pid)) return;
+  async function terminatePidGracefully(pid, identity, maxSteps, stepMs = 500) {
+    const sameProcess = () => !!identity && pidAlive(pid) && identifyProcess(pid) === identity;
+    if (!sameProcess()) return;
     try { killPid(pid, 'SIGTERM'); } catch {}
     for (let i = 0; i < maxSteps; i++) {
-      if (!pidAlive(pid)) return;
+      if (!sameProcess()) return;
       await wait(stepMs);
     }
-    if (pidAlive(pid)) {
+    if (sameProcess()) {
       try { killPid(pid, 'SIGKILL'); } catch {}
     }
   }
 
-  async function runPreStartCleanup(cleanupPids, cleanupScdServiceIds, emitLog) {
-    if (cleanupPids.length > 0) {
-      emitLog(`INFO:   Cleaning up leftover orphan pppd (${cleanupPids.join(', ')})...`);
-      for (const pid of cleanupPids) {
-        await terminatePidGracefully(pid, 10, 500);
-      }
-      for (let i = 0; i < 10 && hasPppInterface(); i++) {
-        await wait(500);
-      }
-    }
-      if (cleanupScdServiceIds.length > 0) {
-      emitLog(`INFO:   Cleaning up leftover SCDynamicStore PPP DNS state (${cleanupScdServiceIds.join(', ')})...`);
-      removeScdServiceKeys(cleanupScdServiceIds);
-    }
-    removeSplitTunnelArtifacts(null, emitLog);
+  function pppServiceIdentity(id, pid) {
+    if (!pid || !/^[A-Za-z0-9._-]+$/.test(id)) return '';
+    try {
+      const state = String(execFile('/usr/sbin/scutil', [], {
+        input: `show State:/Network/Service/${id}/PPP\n`,
+        encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
+      }));
+      const owner = state.match(/^\s*(?:pid|processid)\s*:\s*(\d+)\s*$/im);
+      return Number(owner?.[1]) === pid ? state.trim() : '';
+    } catch { return ''; }
   }
 
-  function collectRemainingCleanupArtifacts() {
+  function trackSessionState(session) {
+    if (!session.pppdPid && session.child.pid && session.vpnIdentity && identifyProcess(session.child.pid) === session.vpnIdentity) {
+      const pid = findChildPppdPid(session.child.pid);
+      const identity = identifyProcess(pid);
+      if (identity) { session.pppdPid = pid; session.pppdIdentity = identity; }
+    }
+    if (!session.pppdIdentity || identifyProcess(session.pppdPid) !== session.pppdIdentity) return;
+    for (const id of listPppServiceIds()) {
+      if (session.beforePppIds.has(id)) continue;
+      const identity = pppServiceIdentity(id, session.pppdPid);
+      if (identity) session.sessionPppIds.set(id, identity);
+    }
+  }
+
+  function collectRemainingCleanupArtifacts(session) {
     const remaining = [];
-    const pppIface = findPppInterface();
+    const pppIface = session?.pppInterface
+      ? (listPppInterfaces().includes(session.pppInterface) ? session.pppInterface : null)
+      : findPppInterface(session?.beforePppInterfaces);
     if (pppIface) remaining.push({ kind: 'ppp', detail: `ppp (${pppIface})` });
     if (hasUniversityDns()) remaining.push({ kind: 'dns', detail: '大学DNS (133.25.*)' });
-    if (existsSync(splitResolverPath)) remaining.push({ kind: 'resolver', detail: `resolver (${splitResolverPath})` });
+    if (isManagedSplitResolver(splitResolverPath)) remaining.push({ kind: 'resolver', detail: `resolver (${splitResolverPath})` });
     return remaining;
   }
 
@@ -476,19 +517,20 @@ function createHelperServer({
       clearInterval(session.trackTimer);
       clearTimeout(session.maxTimer);
 
+      trackSessionState(session);
       const vpnPid = session.child?.pid;
       if (vpnPid && pidAlive(vpnPid) && !session.exited) {
         session.emitLog(`INFO:   Stopping openfortivpn (${reason})...`);
         try {
-          await terminatePidGracefully(vpnPid, 20, 500);
+          await terminatePidGracefully(vpnPid, session.vpnIdentity, 20, 500);
         } catch {}
       }
 
-      const pppdPid = session.pppdPid || findChildPppdPid(vpnPid);
+      const pppdPid = session.pppdPid;
       if (pppdPid && pidAlive(pppdPid)) {
         session.emitLog(`INFO:   Stopping child pppd (${pppdPid})...`);
         try {
-          await terminatePidGracefully(pppdPid, 10, 500);
+          await terminatePidGracefully(pppdPid, session.pppdIdentity, 10, 500);
         } catch {}
         if (pidAlive(pppdPid)) {
           session.emitLog(`WARN:   Force-killing unresponsive pppd (${pppdPid})`);
@@ -501,10 +543,9 @@ function createHelperServer({
 
       // Remove ONLY PPP service state keys created during THIS session.
       const removeSessionScdKeys = verbose => {
-        const afterIds = listPppServiceIds();
-        const newIds = new Set([...session.sessionPppIds, ...afterIds].filter(id => !session.beforePppIds.has(id)));
-        if (newIds.size > 0) {
-          const list = [...newIds];
+        const newIds = [...session.sessionPppIds].filter(([id, identity]) => pppServiceIdentity(id, session.pppdPid) === identity).map(([id]) => id);
+        if (newIds.length > 0) {
+          const list = newIds;
           if (verbose) {
             session.emitLog(`INFO:   Removing SCDynamicStore PPP state for service ${list.join(', ')}...`);
           }
@@ -517,7 +558,7 @@ function createHelperServer({
 
       // Poll up to cleanupTimeoutMs (default 10s) for macOS configd/mDNSResponder/interface propagation.
       const maxChecks = Math.max(1, Math.ceil(cleanupTimeoutMs / Math.max(1, cleanupPollMs)));
-      let remaining = collectRemainingCleanupArtifacts();
+      let remaining = collectRemainingCleanupArtifacts(session);
       for (let i = 0; i < maxChecks && remaining.length > 0; i++) {
         await wait(cleanupPollMs);
         if (remaining.some(item => item.kind === 'resolver')) {
@@ -526,7 +567,7 @@ function createHelperServer({
         if (remaining.some(item => item.kind === 'dns')) {
           try { removeSessionScdKeys(false); } catch {}
         }
-        remaining = collectRemainingCleanupArtifacts();
+        remaining = collectRemainingCleanupArtifacts(session);
       }
 
       try { session.writer?.destroy(); } catch {}
@@ -564,7 +605,7 @@ function createHelperServer({
   }
 
   async function startSession(socket, rawReq) {
-    if (activeSession) {
+    if (activeSession || starting) {
       sendMsg(socket, { type: 'error', code: 'SESSION_ACTIVE', message: '別のVPNセッションが実行中です。' });
       return;
     }
@@ -573,19 +614,42 @@ function createHelperServer({
       sendMsg(socket, { type: 'error', code: 'INVALID_REQUEST', message: validated.error });
       return;
     }
-    const binary = findBinary();
-    if (!binary) {
-      sendMsg(socket, { type: 'error', code: 'BINARY_MISSING', message: 'openfortivpn が見つかりません。' });
-      return;
-    }
-
-    const params = validated.value;
-    const secrets = [params.password];
+    const reservation = { cancelled: false, done: null };
+    starting = reservation;
     daemonState = 'connecting';
     lastError = null;
     lastDisconnectReason = null;
+    let dir;
+    reservation.done = (async () => {
+      const binary = await findBinary();
+      if (reservation.cancelled) {
+        sendMsg(socket, { type: 'error', code: 'START_CANCELLED', message: 'VPN接続の開始を取り消しました。' });
+        daemonState = 'disconnected';
+        lastDisconnectReason = 'userRequested';
+        return;
+      }
+      if (!binary) throw Error('管理者が導入した openfortivpn が見つかりません。');
+      dir = mkdtempSync(path.join(tmpdir(), 'hoppi-vpn-helper-'));
+      launchSession(socket, validated.value, binary, dir);
+    })();
+    try {
+      await reservation.done;
+    } catch (error) {
+      if (activeSession && activeSession.dir === dir) {
+        activeSession.exitCode=1;
+        activeSession.emitLog('ERROR:  VPNの起動処理に失敗しました。');
+        await teardownSession(activeSession,'process-error');
+      } else if (!activeSession) {
+        if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
+        daemonState = 'error';
+        lastError = error.message;
+      }
+      throw error;
+    } finally { if (starting === reservation) starting = null; }
+  }
 
-    const dir = mkdtempSync(path.join(tmpdir(), 'hoppi-vpn-helper-'));
+  function launchSession(socket, params, binary, dir) {
+    const secrets = [params.password];
     const inFifo = path.join(dir, 'in.fifo');
     execFile('/usr/bin/mkfifo', ['-m', '0600', inFifo]);
 
@@ -604,6 +668,7 @@ function createHelperServer({
           session.reachedUp = true;
           session.upAtMs = Date.now();
         }
+        trackSessionState(session);
         if (session.mode === 'split') {
           applySplitTunnel(session, emitLog);
         }
@@ -617,13 +682,15 @@ function createHelperServer({
       sendMsg(session?.socket || socket, { type: 'log', line });
     };
 
-    await runPreStartCleanup(params.cleanupPids, params.cleanupScdServiceIds, emitLog);
-
     const beforePppIds = new Set(listPppServiceIds());
-    const sessionPppIds = new Set();
+    const beforePppInterfaces = new Set(listPppInterfaces());
+    const sessionPppIds = new Map();
     const gatewayRoute = params.mode === 'split' ? resolveGatewayRouteInfo() : null;
 
-    const child = spawnProc(binary, ['-c', inFifo], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawnProc(binary, ['-c', inFifo], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { PATH:'/usr/bin:/bin:/usr/sbin:/sbin', OPENSSL_CONF:'/dev/null', OPENSSL_MODULES:RUNTIME_DIR }
+    });
     const startedAtMs = Date.now();
     session = {
       socket,
@@ -631,6 +698,7 @@ function createHelperServer({
       mode: params.mode,
       gatewayRoute,
       splitApplied: false,
+      pppInterface: null,
       addedSplitRoute: false,
       addedSplitResolver: false,
       addedGatewayHost: null,
@@ -638,8 +706,11 @@ function createHelperServer({
       child,
       writer: null,
       beforePppIds,
+      beforePppInterfaces,
       sessionPppIds,
       pppdPid: null,
+      pppdIdentity: '',
+      vpnIdentity: identifyProcess(child.pid),
       startedAt: new Date(startedAtMs).toISOString(),
       startedAtMs,
       reachedUp: false,
@@ -678,7 +749,12 @@ function createHelperServer({
     // Stream config via in.fifo (kernel pipe buffer only; never written to disk blocks).
     const writer = createWriteStream(inFifo, { flags: 'w' });
     session.writer = writer;
-    writer.on('error', () => {});
+    writer.on('error', () => {
+      if (session.tearingDown || session.exited) return;
+      session.exitCode=1;
+      emitLog('ERROR:  VPN設定を子プロセスへ渡せませんでした。');
+      teardownSession(session, 'process-error').catch(() => {});
+    });
     writer.on('finish', () => {
       if (!session.tearingDown && !session.exited) {
         sendMsg(session.socket, { type: 'started' });
@@ -688,15 +764,7 @@ function createHelperServer({
 
     session.trackTimer = setInterval(() => {
       if (session.exited || session.tearingDown) return;
-      if (!session.pppdPid && child.pid) {
-        const found = findChildPppdPid(child.pid);
-        if (found) session.pppdPid = found;
-      }
-      for (const sid of listPppServiceIds()) {
-        if (!session.beforePppIds.has(sid)) {
-          session.sessionPppIds.add(sid);
-        }
-      }
+      trackSessionState(session);
     }, 500);
     session.trackTimer.unref?.();
 
@@ -749,6 +817,10 @@ function createHelperServer({
           sendMsg(socket, { type: 'error', code: 'INVALID_JSON', message: 'JSONの解析に失敗しました。' });
           continue;
         }
+        if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+          sendMsg(socket, { type: 'error', code: 'INVALID_REQUEST', message: 'リクエスト形式が不正です。' });
+          continue;
+        }
         if (msg.type === 'status') {
           if (msg.probe) {
             probeMoodle().then(ok => {
@@ -764,7 +836,11 @@ function createHelperServer({
             sendMsg(socket, { type: 'error', code: 'START_FAILED', message: err.message });
           });
         } else if (msg.type === 'stop') {
-          if (!activeSession) {
+          if (starting && !activeSession) {
+            starting.cancelled = true;
+            starting.done.then(() => sendMsg(socket, { type: 'stopped', ok: true, wasRunning: true, state: daemonState }),
+              err => sendMsg(socket, { type: 'error', code: 'STOP_FAILED', message: err.message }));
+          } else if (!activeSession) {
             daemonState = 'disconnected';
             lastError = null;
             sendMsg(socket, { type: 'stopped', ok: true, wasRunning: false, state: daemonState });
@@ -787,20 +863,25 @@ function createHelperServer({
         if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
       } catch {}
       server.once('error', reject);
-      server.listen(socketPath, () => {
-        server.removeListener('error', reject);
-        try {
-          if (typeof process.getuid === 'function' && process.getuid() === 0 && Number.isInteger(socketUid) && socketUid >= 0) {
-            fs.chownSync(socketPath, socketUid, Number.isInteger(socketGid) && socketGid >= 0 ? socketGid : 0);
-          }
-          fs.chmodSync(socketPath, 0o600);
-        } catch {}
-        resolve(server);
-      });
+      // Bind the socket privately before transferring ownership to the registered user.
+      const previousMask = process.umask(0o077);
+      try {
+        server.listen(socketPath, () => {
+          server.removeListener('error', reject);
+          try {
+            if (typeof process.getuid === 'function' && process.getuid() === 0 && Number.isInteger(socketUid) && socketUid >= 0) {
+              fs.chownSync(socketPath, socketUid, Number.isInteger(socketGid) && socketGid >= 0 ? socketGid : 0);
+            }
+            fs.chmodSync(socketPath, 0o600);
+          } catch (error) { server.close(); reject(error); return; }
+          resolve(server);
+        });
+      } finally { process.umask(previousMask); }
     });
   }
 
   async function close() {
+    if (starting && !activeSession) { starting.cancelled = true; await starting.done.catch(() => {}); }
     if (activeSession) {
       activeSession.stoppedByCommand = true;
       await teardownSession(activeSession, 'daemon-shutdown');
@@ -829,12 +910,16 @@ if (require.main === module) {
 
 module.exports = {
   HELPER_VERSION,
+  NODE_PATH,
+  OPENFORTIVPN_PATH,
+  trustedExecutable,
   ALLOWED_HOST,
   ALLOWED_PORT,
   MOODLE_HOST,
   MOODLE_PORT,
   SPLIT_SUBNET,
   SPLIT_RESOLVER_PATH,
+  SPLIT_RESOLVER_HEADER,
   UNIVERSITY_DNS_SERVERS,
   DEFAULT_SOCKET_PATH,
   DEFAULT_MAX_SESSION_MS,
